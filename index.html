@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="bn"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>My Cloud</title>
+<style>
+body{font-family:sans-serif;margin:0;padding:12px;background:#f4f6f8;color:#111}
+h2{margin:0 0 10px}
+.card{background:#fff;border-radius:12px;padding:12px;margin-bottom:12px;box-shadow:0 1px 4px #0002}
+input,select,button{width:100%;box-sizing:border-box;padding:10px;margin:4px 0;font-size:16px;border-radius:8px;border:1px solid #ccc}
+button{background:#2481cc;color:#fff;border:0}
+.tools{display:flex;gap:6px}
+.tools select{flex:1}
+.row{display:flex;align-items:center;gap:8px;border-bottom:1px solid #eee;padding:8px 0}
+.row div{flex:1;min-width:0}
+.row .n{word-break:break-all;font-size:14px;cursor:pointer;color:#2481cc}
+.row .m{font-size:12px;color:#888}
+.row button{width:auto;padding:6px 12px;margin:0}
+.row button.del{background:#d33}
+#log{font-size:13px;color:#555;white-space:pre-wrap}
+progress{width:100%}
+#viewer{display:none;position:fixed;inset:0;background:#000;z-index:99;flex-direction:column}
+.vbar{display:flex;gap:6px;align-items:center;padding:8px;color:#fff}
+.vbar span{flex:1;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.vbar button{width:auto;padding:8px 14px;margin:0}
+#vbody{flex:1;overflow:auto;display:flex;align-items:center;justify-content:center;color:#fff}
+#vbody img,#vbody video{max-width:100%;max-height:100%}
+#vbody audio{width:92%}
+@media(prefers-color-scheme:dark){body{background:#111;color:#eee}.card{background:#1e1e1e}input,select{background:#2a2a2a;color:#eee;border-color:#444}.row{border-color:#333}#log{color:#aaa}}
+</style></head><body>
+<h2>☁️ My Cloud</h2>
+<div class="card" id="loginBox">
+<input id="apiId" placeholder="api_id" inputmode="numeric">
+<input id="apiHash" placeholder="api_hash">
+<input id="phone" placeholder="+8801XXXXXXXXX" inputmode="tel">
+<button id="loginBtn">Login</button>
+</div>
+<div class="card" id="appBox" style="display:none">
+<input type="file" id="file" multiple>
+<button id="uploadBtn">⬆ Upload</button>
+<button id="splitBtn">📦 বড় ফাইল আপলোড (ভাগ করে)</button>
+<progress id="bar" value="0" max="100"></progress>
+<input id="q" placeholder="🔎 নাম দিয়ে খুঁজুন">
+<div class="tools">
+<select id="kind">
+<option value="all">সব</option>
+<option value="photo">ছবি</option>
+<option value="video">ভিডিও</option>
+<option value="audio">অডিও</option>
+<option value="doc">ডকুমেন্ট</option>
+<option value="archive">আর্কাইভ</option>
+<option value="other">অন্যান্য</option>
+</select>
+<select id="sort">
+<option value="new">নতুন আগে</option>
+<option value="name">নাম</option>
+<option value="size">আকার</option>
+</select>
+</div>
+<button id="refreshBtn">🔄 Refresh</button>
+<div id="groups"></div>
+<div id="list"></div>
+</div>
+<div class="card" id="log">Ready</div>
+<div id="viewer">
+<div class="vbar"><button id="vprev">◀</button><span id="vtitle"></span><button id="vnext">▶</button><button id="vclose">✕</button></div>
+<div id="vbody"></div>
+</div>
+<script src="telegram.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const log=t=>{$('log').textContent=t};
+const TITLE='My Cloud Storage';
+const PART=10*1024*1024; // পরীক্ষার জন্য ১০ MB। পরে 50*1024*1024 করবেন
+let client=null,channel=null,all=[],groups=[],view=[],vi=-1,vurl=null;
+['apiId','apiHash','phone'].forEach(k=>{$(k).value=localStorage.getItem(k)||''});
+
+function lib(){
+  const T=window.telegram;
+  if(!T) throw new Error('telegram.js লোড হয়নি');
+  return {TelegramClient:T.TelegramClient,StringSession:T.sessions.StringSession,Api:T.Api};
+}
+function getBuf(){
+  if(window.Buffer) return window.Buffer;
+  const T=window.telegram,h=T.helpers||T.Helpers||{};
+  if(h.generateRandomBytes) return h.generateRandomBytes(1).constructor;
+  throw new Error('Buffer পাওয়া যায়নি');
+}
+function getCustomFile(){
+  const T=window.telegram;
+  const c=(T.client&&T.client.uploads&&T.client.uploads.CustomFile)||(T.uploads&&T.uploads.CustomFile)||T.CustomFile;
+  if(!c) throw new Error('CustomFile পাওয়া যায়নি');
+  return c;
+}
+async function sha256hex(buf){
+  const h=await crypto.subtle.digest('SHA-256',buf);
+  return [...new Uint8Array(h)].map(b=>b.toString(16).padStart(2,'0')).join('');
+}
+const nm=m=>m.file.name||('file_'+m.id);
+const mb=b=>(Number(b)/1048576).toFixed(1)+' MB';
+function kind(m){
+  const mt=m.file.mimeType||'';
+  const n=nm(m).toLowerCase();
+  if(mt.startsWith('image/')) return 'photo';
+  if(mt.startsWith('video/')) return 'video';
+  if(mt.startsWith('audio/')) return 'audio';
+  if(/\.(zip|rar|7z|tar|gz)$/.test(n)) return 'archive';
+  if(mt==='application/pdf'||mt.startsWith('text/')||/\.(pdf|docx?|xlsx?|pptx?|txt|csv)$/.test(n)) return 'doc';
+  return 'other';
+}
+
+async function login(){
+  try{
+    const {TelegramClient,StringSession}=lib();
+    const apiId=parseInt($('apiId').value.trim());
+    const apiHash=$('apiHash').value.trim();
+    const phone=$('phone').value.trim();
+    localStorage.setItem('apiId',apiId);
+    localStorage.setItem('apiHash',apiHash);
+    localStorage.setItem('phone',phone);
+    log('Connecting...');
+    client=new TelegramClient(new StringSession(localStorage.getItem('session')||''),apiId,apiHash,{connectionRetries:5});
+    await client.start({
+      phoneNumber:async()=>phone,
+      phoneCode:async()=>prompt('Telegram-এ আসা কোড লিখুন')||'',
+      password:async()=>prompt('2-step password (না থাকলে ফাঁকা রাখুন)')||'',
+      onError:e=>log('Error: '+e.message)
+    });
+    localStorage.setItem('session',client.session.save());
+    await setupChannel();
+    $('loginBox').style.display='none';
+    $('appBox').style.display='block';
+    await refresh();
+  }catch(e){log('Error: '+(e.message||e));}
+}
+
+async function setupChannel(){
+  const {Api}=lib();
+  log('চ্যানেল খোঁজা হচ্ছে...');
+  const ds=await client.getDialogs({limit:300});
+  const d=ds.find(x=>x.isChannel&&x.title===TITLE);
+  if(d){channel=d.entity;return;}
+  const r=await client.invoke(new Api.channels.CreateChannel({title:TITLE,about:'Private storage',broadcast:true}));
+  channel=r.chats[0];
+}
+
+async function upload(){
+  const files=[...$('file').files];
+  if(!files.length) return log('আগে ফাইল বাছুন');
+  for(const f of files){
+    try{
+      log('Uploading: '+f.name);
+      const B=getBuf(),CF=getCustomFile();
+      const data=B.from(await f.arrayBuffer());
+      const cf=new CF(f.name,f.size,'',data);
+      await client.sendFile(channel,{file:cf,forceDocument:true,caption:f.name,workers:3,
+        progressCallback:p=>{$('bar').value=Math.round(Number(p)*100)}});
+    }catch(e){log('Upload error: '+(e.message||e));return;}
+  }
+  $('bar').value=0;
+  log('Upload শেষ ✅');
+  await refresh();
+}
+
+async function uploadSplit(){
+  const files=[...$('file').files];
+  if(!files.length) return log('আগে ফাইল বাছুন');
+  const B=getBuf(),CF=getCustomFile();
+  for(const f of files){
+    const total=Math.ceil(f.size/PART);
+    const safe=f.name.replace(/\|/g,'_');
+    const ex=groups.find(g=>g.name===safe&&g.size===f.size);
+    for(let i=0;i<total;i++){
+      try{
+        log('অংশ '+(i+1)+'/'+total+' : '+f.name);
+        const ab=await f.slice(i*PART,Math.min(f.size,(i+1)*PART)).arrayBuffer();
+        const h=await sha256hex(ab);
+        if(ex&&ex.parts[i+1]&&ex.parts[i+1].h===h) continue;
+        const data=B.from(ab);
+        const pname=safe+'.part'+String(i+1).padStart(3,'0');
+        const cap=['MCPART',safe,i+1,total,f.size,h].join('|');
+        const cf=new CF(pname,data.length,'',data);
+        await client.sendFile(channel,{file:cf,forceDocument:true,caption:cap,workers:3,
+          progressCallback:p=>{$('bar').value=Math.round(Number(p)*100)}});
+      }catch(e){log('Upload error (অংশ '+(i+1)+'): '+(e.message||e));return;}
+    }
+  }
+  $('bar').value=0;
+  log('বড় ফাইল আপলোড শেষ ✅');
+  await refresh();
+}
+
+async function refresh(){
+  try{
+    log('লোড হচ্ছে...');
+    const msgs=await client.getMessages(channel,{limit:500});
+    const map={};
+    const list=[];
+    msgs.filter(m=>m.file).forEach(m=>{
+      const p=(m.message||'').split('|');
+      if(p[0]==='MCPART'&&p.length===6){
+        const key=p[1]+'|'+p[4];
+        const g=map[key]||(map[key]={name:p[1],size:Number(p[4]),total:Number(p[3]),parts:{}});
+        g.parts[Number(p[2])]={m:m,h:p[5]};
+      }else list.push(m);
+    });
+    all=list;
+    groups=Object.values(map);
+    render();
+    renderGroups();
+    log(all.length+' টি ফাইল, '+groups.length+' টি বড় ফাইল');
+  }catch(e){log('Error: '+(e.message||e));}
+}
+
+function render(){
+  const q=$('q').value.trim().toLowerCase();
+  const k=$('kind').value,s=$('sort').value;
+  const a=all.filter(m=>(k==='all'||kind(m)===k)&&(!q||nm(m).toLowerCase().includes(q)));
+  a.sort((x,y)=>s==='name'?nm(x).localeCompare(nm(y)):s==='size'?Number(y.file.size)-Number(x.file.size):y.id-x.id);
+  view=a.filter(m=>['photo','video','audio'].includes(kind(m)));
+  const box=$('list');box.innerHTML='';
+  a.forEach(m=>{
+    const row=document.createElement('div');row.className='row';
+    const d=document.createElement('div');
+    const n=document.createElement('div');n.className='n';n.textContent=nm(m);
+    const t=document.createElement('div');t.className='m';
+    t.textContent=mb(m.file.size)+' • '+new Date(m.date*1000).toLocaleDateString();
+    d.append(n,t);
+    if(['photo','video','audio'].includes(kind(m))){n.onclick=()=>openV(view.indexOf(m));}
+    else{n.onclick=()=>download(m);}
+    const b1=document.createElement('button');b1.textContent='⬇';b1.onclick=()=>download(m);
+    const b2=document.createElement('button');b2.textContent='🗑';b2.className='del';b2.onclick=()=>del(m);
+    row.append(d,b1,b2);box.append(row);
+  });
+  if(!a.length) box.textContent='কোনো ফাইল নেই';
+}
+
+function renderGroups(){
+  const box=$('groups');box.innerHTML='';
+  groups.forEach(g=>{
+    const have=Object.keys(g.parts).length;
+    const row=document.createElement('div');row.className='row';
+    const d=document.createElement('div');
+    const n=document.createElement('div');n.className='n';n.textContent='📦 '+g.name;
+    const t=document.createElement('div');t.className='m';
+    t.textContent=mb(g.size)+' • অংশ '+have+'/'+g.total+(have<g.total?' ⚠ অসম্পূর্ণ':'');
+    d.append(n,t);
+    const b1=document.createElement('button');b1.textContent='⬇';b1.onclick=()=>joinDownload(g);
+    const b2=document.createElement('button');b2.textContent='🗑';b2.className='del';b2.onclick=()=>delGroup(g);
+    row.append(d,b1,b2);box.append(row);
+  });
+}
+
+async function download(m){
+  try{
+    log('Downloading...');
+    const buf=await client.downloadMedia(m,{progressCallback:(a,t)=>{$('bar').value=Math.round(Number(a)/Number(t)*100)}});
+    const url=URL.createObjectURL(new Blob([buf]));
+    const a=document.createElement('a');
+    a.href=url;a.download=nm(m);a.click();
+    $('bar').value=0;
+    log('Download শেষ ✅');
+  }catch(e){log('Error: '+(e.message||e));}
+}
+
+async function joinDownload(g){
+  const have=Object.keys(g.parts).length;
+  if(have<g.total) return log('সব অংশ নেই ('+have+'/'+g.total+')। আবার বড় ফাইল আপলোড চাপলে বাকি অংশ যাবে।');
+  if(g.size>600*1048576&&!confirm('ফাইলটি বড় ('+mb(g.size)+')। ফোনের মেমরি কম হলে আটকে যেতে পারে। চালিয়ে যাবেন?')) return;
+  const blobs=[];
+  try{
+    for(let i=1;i<=g.total;i++){
+      log('ডাউনলোড অংশ '+i+'/'+g.total);
+      const buf=await client.downloadMedia(g.parts[i].m,{progressCallback:(a,t)=>{$('bar').value=Math.round(Number(a)/Number(t)*100)}});
+      const h=await sha256hex(buf);
+      if(h!==g.parts[i].h) throw new Error('অংশ '+i+'-এর চেকসাম মেলেনি, ফাইল নষ্ট');
+      blobs.push(new Blob([buf]));
+    }
+    const url=URL.createObjectURL(new Blob(blobs));
+    const a=document.createElement('a');
+    a.href=url;a.download=g.name;a.click();
+    $('bar').value=0;
+    log('জোড়া লাগানো শেষ ✅ (চেকসাম ঠিক আছে)');
+  }catch(e){log('Error: '+(e.message||e));}
+}
+
+async function del(m){
+  if(!confirm('"'+nm(m)+'" স্থায়ীভাবে মুছে ফেলবেন? এটি আর ফেরত আনা যাবে না.')) return;
+  try{
+    await client.deleteMessages(channel,[m.id],{revoke:true});
+    all=all.filter(x=>x.id!==m.id);
+    render();
+    log('মুছে ফেলা হয়েছে ✅');
+  }catch(e){log('Delete error: '+(e.message||e));}
+}
+
+async function delGroup(g){
+  if(!confirm('"'+g.name+'" ও এর সব অংশ স্থায়ীভাবে মুছে ফেলবেন?')) return;
+  try{
+    const ids=Object.values(g.parts).map(p=>p.m.id);
+    await client.deleteMessages(channel,ids,{revoke:true});
+    await refresh();
+    log('মুছে ফেলা হয়েছে ✅');
+  }catch(e){log('Delete error: '+(e.message||e));}
+}
+
+function closeV(){
+  const b=$('vbody');
+  b.querySelectorAll('video,audio').forEach(e=>e.pause());
+  b.innerHTML='';
+  if(vurl){URL.revokeObjectURL(vurl);vurl=null;}
+  $('viewer').style.display='none';
+  vi=-1;
+}
+
+async function openV(i){
+  if(i<0||i>=view.length) return;
+  const m=view[i];
+  const k=kind(m);
+  try{
+    log('লোড হচ্ছে: '+nm(m));
+    const buf=await client.downloadMedia(m,{progressCallback:(a,t)=>{$('bar').value=Math.round(Number(a)/Number(t)*100)}});
+    $('bar').value=0;
+    if(vurl) URL.revokeObjectURL(vurl);
+    vurl=URL.createObjectURL(new Blob([buf],{type:m.file.mimeType||''}));
+    vi=i;
+    $('vtitle').textContent=(i+1)+'/'+view.length+'  '+nm(m);
+    const b=$('vbody');b.innerHTML='';
+    let el;
+    if(k==='photo'){el=document.createElement('img');}
+    else if(k==='video'){el=document.createElement('video');el.controls=true;el.playsInline=true;el.autoplay=true;}
+    else{el=document.createElement('audio');el.controls=true;el.autoplay=true;el.onended=()=>openV(vi+1);}
+    el.src=vurl;
+    b.append(el);
+    $('viewer').style.display='flex';
+    log('চলছে ✅');
+  }catch(e){log('Error: '+(e.message||e));}
+}
+
+$('loginBtn').onclick=login;
+$('uploadBtn').onclick=upload;
+$('splitBtn').onclick=uploadSplit;
+$('refreshBtn').onclick=refresh;
+$('q').oninput=render;
+$('kind').onchange=render;
+$('sort').onchange=render;
+$('vclose').onclick=closeV;
+$('vprev').onclick=()=>openV(vi-1);
+$('vnext').onclick=()=>openV(vi+1);
+(function(){
+  let x0=0;
+  const b=$('vbody');
+  b.addEventListener('touchstart',e=>{x0=e.changedTouches[0].clientX},{passive:true});
+  b.addEventListener('touchend',e=>{
+    if(e.touches.length) return;
+    const dx=e.changedTouches[0].clientX-x0;
+    if(Math.abs(dx)>80) openV(vi+(dx<0?1:-1));
+  },{passive:true});
+})();
+
+if(localStorage.getItem('session')&&localStorage.getItem('apiId')) login();
+</script></body></html>
