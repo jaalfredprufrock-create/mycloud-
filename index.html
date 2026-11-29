@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="bn"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#2481cc">
 <title>My Cloud</title>
 <style>
 body{font-family:sans-serif;margin:0;padding:12px;background:#f4f6f8;color:#111}
@@ -9,13 +10,14 @@ h2{margin:0 0 10px}
 input,select,button{width:100%;box-sizing:border-box;padding:10px;margin:4px 0;font-size:16px;border-radius:8px;border:1px solid #ccc}
 button{background:#2481cc;color:#fff;border:0}
 .tools{display:flex;gap:6px}
-.tools select{flex:1}
+.tools select,.tools button{flex:1}
 .row{display:flex;align-items:center;gap:8px;border-bottom:1px solid #eee;padding:8px 0}
 .row div{flex:1;min-width:0}
 .row .n{word-break:break-all;font-size:14px;cursor:pointer;color:#2481cc}
 .row .m{font-size:12px;color:#888}
-.row button{width:auto;padding:6px 12px;margin:0}
+.row button{width:auto;padding:6px 10px;margin:0}
 .row button.del{background:#d33}
+.row button.mv{background:#6b7b8c}
 #log{font-size:13px;color:#555;white-space:pre-wrap}
 progress{width:100%}
 #viewer{display:none;position:fixed;inset:0;background:#000;z-index:99;flex-direction:column}
@@ -25,6 +27,13 @@ progress{width:100%}
 #vbody{flex:1;overflow:auto;display:flex;align-items:center;justify-content:center;color:#fff}
 #vbody img,#vbody video{max-width:100%;max-height:100%}
 #vbody audio{width:92%}
+#lock{display:flex;position:fixed;inset:0;background:#111;z-index:200;align-items:center;justify-content:center}
+.lbox{width:80%;max-width:320px;color:#fff;text-align:center}
+.lbox input{text-align:center;font-size:24px;letter-spacing:6px;background:#2a2a2a;color:#fff;border-color:#444}
+#lockMsg{color:#f66;min-height:20px;font-size:14px}
+#lockCancel{background:#555}
+#mv{display:none;position:fixed;inset:0;background:#000c;z-index:150;align-items:center;justify-content:center}
+#mv .card{width:80%;max-width:320px}
 @media(prefers-color-scheme:dark){body{background:#111;color:#eee}.card{background:#1e1e1e}input,select{background:#2a2a2a;color:#eee;border-color:#444}.row{border-color:#333}#log{color:#aaa}}
 </style></head><body>
 <h2>☁️ My Cloud</h2>
@@ -39,6 +48,12 @@ progress{width:100%}
 <button id="uploadBtn">⬆ Upload</button>
 <button id="splitBtn">📦 বড় ফাইল আপলোড (ভাগ করে)</button>
 <progress id="bar" value="0" max="100"></progress>
+<select id="folder"></select>
+<div class="tools">
+<button id="fNew">📁 নতুন</button>
+<button id="fRen">✏ নাম</button>
+<button id="fDel">🗑 ফোল্ডার</button>
+</div>
 <input id="q" placeholder="🔎 নাম দিয়ে খুঁজুন">
 <div class="tools">
 <select id="kind">
@@ -57,6 +72,10 @@ progress{width:100%}
 </select>
 </div>
 <button id="refreshBtn">🔄 Refresh</button>
+<div class="tools">
+<button id="lockBtn">🔒 এখনই লক</button>
+<button id="pinBtn">🔑 PIN বদলান</button>
+</div>
 <div id="groups"></div>
 <div id="list"></div>
 </div>
@@ -65,15 +84,101 @@ progress{width:100%}
 <div class="vbar"><button id="vprev">◀</button><span id="vtitle"></span><button id="vnext">▶</button><button id="vclose">✕</button></div>
 <div id="vbody"></div>
 </div>
+<div id="mv"><div class="card">
+<div id="mvTitle"></div>
+<select id="mvSel"></select>
+<button id="mvOk">OK</button>
+<button id="mvCancel" style="background:#555">বাতিল</button>
+</div></div>
+<div id="lock"><div class="lbox">
+<h3 id="lockTitle">My Cloud</h3>
+<input id="lockIn" type="password" inputmode="numeric" maxlength="8" autocomplete="off">
+<div id="lockMsg"></div>
+<button id="lockOk">OK</button>
+<button id="lockCancel" style="display:none">বাতিল</button>
+</div></div>
 <script src="telegram.js"></script>
 <script>
 const $=id=>document.getElementById(id);
 const log=t=>{$('log').textContent=t};
 const TITLE='My Cloud Storage';
-const PART=10*1024*1024; // পরীক্ষার জন্য ১০ MB। পরে 50*1024*1024 করবেন
-let client=null,channel=null,all=[],groups=[],view=[],vi=-1,vurl=null;
+const PART=50*1024*1024;
+let client=null,channel=null,all=[],groups=[],view=[],vi=-1,vurl=null,cur='__all__';
 ['apiId','apiHash','phone'].forEach(k=>{$(k).value=localStorage.getItem(k)||''});
 
+/* ---------- PIN ---------- */
+const enc=new TextEncoder();
+async function hashPin(pin,salt){
+  const k=await crypto.subtle.importKey('raw',enc.encode(pin),'PBKDF2',false,['deriveBits']);
+  const bits=await crypto.subtle.deriveBits({name:'PBKDF2',salt:enc.encode(salt),iterations:100000,hash:'SHA-256'},k,256);
+  return [...new Uint8Array(bits)].map(b=>b.toString(16).padStart(2,'0')).join('');
+}
+function hasPin(){return !!localStorage.getItem('pinHash');}
+function lockWait(){const u=Number(localStorage.getItem('pinLockUntil'))||0;return Math.max(0,Math.ceil((u-Date.now())/1000));}
+
+function askPin(title,cancelable){
+  return new Promise(res=>{
+    const L=$('lock');
+    $('lockTitle').textContent=title;
+    $('lockIn').value='';
+    $('lockMsg').textContent='';
+    $('lockCancel').style.display=cancelable?'block':'none';
+    L.style.display='flex';
+    const done=ok=>{L.style.display='none';$('lockOk').onclick=null;$('lockCancel').onclick=null;res(ok);};
+    $('lockOk').onclick=async()=>{
+      const w=lockWait();
+      if(w>0){$('lockMsg').textContent=w+' সেকেন্ড অপেক্ষা করুন';return;}
+      const h=await hashPin($('lockIn').value,localStorage.getItem('pinSalt')||'');
+      if(h===localStorage.getItem('pinHash')){localStorage.setItem('pinFails','0');done(true);return;}
+      const f=(Number(localStorage.getItem('pinFails'))||0)+1;
+      localStorage.setItem('pinFails',f);
+      if(f>=5) localStorage.setItem('pinLockUntil',Date.now()+Math.min(30*Math.pow(2,f-5),3600)*1000);
+      $('lockMsg').textContent='ভুল PIN'+(f>=5?' — কিছুক্ষণ অপেক্ষা করুন':'');
+      $('lockIn').value='';
+    };
+    $('lockCancel').onclick=()=>done(false);
+  });
+}
+
+function setupPin(){
+  return new Promise(res=>{
+    const L=$('lock');
+    let first=null;
+    $('lockTitle').textContent='নতুন PIN সেট করুন (৪-৮ অঙ্ক)';
+    $('lockIn').value='';
+    $('lockMsg').textContent='';
+    $('lockCancel').style.display='none';
+    L.style.display='flex';
+    $('lockOk').onclick=async()=>{
+      const p=$('lockIn').value;
+      if(!/^\d{4,8}$/.test(p)){$('lockMsg').textContent='৪-৮ অঙ্কের সংখ্যা দিন';return;}
+      if(first===null){first=p;$('lockIn').value='';$('lockMsg').textContent='';$('lockTitle').textContent='আবার একই PIN লিখুন';return;}
+      if(p!==first){first=null;$('lockIn').value='';$('lockTitle').textContent='মেলেনি। নতুন PIN সেট করুন';return;}
+      const salt=crypto.getRandomValues(new Uint8Array(16)).join('');
+      localStorage.setItem('pinSalt',salt);
+      localStorage.setItem('pinHash',await hashPin(p,salt));
+      localStorage.setItem('pinFails','0');
+      localStorage.removeItem('pinLockUntil');
+      L.style.display='none';
+      $('lockOk').onclick=null;
+      res(true);
+    };
+  });
+}
+
+$('lockIn').addEventListener('keydown',e=>{if(e.key==='Enter') $('lockOk').click();});
+
+let hiddenAt=0;
+document.addEventListener('visibilitychange',async()=>{
+  if(document.hidden){hiddenAt=Date.now();return;}
+  if(hiddenAt&&Date.now()-hiddenAt>60000&&hasPin()&&$('lock').style.display!=='flex'){
+    closeV();
+    await askPin('PIN দিন',false);
+  }
+  hiddenAt=0;
+});
+
+/* ---------- টেলিগ্রাম ---------- */
 function lib(){
   const T=window.telegram;
   if(!T) throw new Error('telegram.js লোড হয়নি');
@@ -97,6 +202,7 @@ async function sha256hex(buf){
 }
 const nm=m=>m.file.name||('file_'+m.id);
 const mb=b=>(Number(b)/1048576).toFixed(1)+' MB';
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function kind(m){
   const mt=m.file.mimeType||'';
   const n=nm(m).toLowerCase();
@@ -108,6 +214,126 @@ function kind(m){
   return 'other';
 }
 
+/* ---------- ফোল্ডার ---------- */
+const safeName=s=>(s||'').trim().replace(/\|/g,'_').slice(0,40);
+const capFor=(name,folder)=>folder?('MCDIR|'+folder+'|'+name):name;
+const partCap=(name,i,total,size,h,folder)=>['MCPART',name,i,total,size,h].concat(folder?[folder]:[]).join('|');
+const upFolder=()=>cur==='__all__'?'':cur;
+const inF=f=>cur==='__all__'||f===cur;
+
+function extraFolders(){try{return JSON.parse(localStorage.getItem('folders')||'[]');}catch(e){return [];}}
+function saveExtra(a){localStorage.setItem('folders',JSON.stringify(a));}
+function foldersList(){
+  const s=new Set(extraFolders());
+  all.forEach(m=>{if(m._f) s.add(m._f);});
+  groups.forEach(g=>{if(g.folder) s.add(g.folder);});
+  return [...s].sort();
+}
+function fillFolderSel(){
+  const sel=$('folder');const keep=cur;
+  sel.innerHTML='';
+  const add=(v,t)=>{const o=document.createElement('option');o.value=v;o.textContent=t;sel.append(o);};
+  add('__all__','🗂 সব ফাইল');
+  add('','🏠 মূল ফোল্ডার');
+  foldersList().forEach(f=>add(f,'📁 '+f));
+  sel.value=keep;
+  if(sel.value!==keep){cur='__all__';sel.value=cur;}
+}
+function pickFolder(title,current){
+  return new Promise(res=>{
+    $('mvTitle').textContent=title;
+    const sel=$('mvSel');sel.innerHTML='';
+    const add=(v,t)=>{const o=document.createElement('option');o.value=v;o.textContent=t;sel.append(o);};
+    add('','🏠 মূল ফোল্ডার');
+    foldersList().forEach(f=>add(f,'📁 '+f));
+    add('__new__','➕ নতুন ফোল্ডার...');
+    sel.value=current||'';
+    $('mv').style.display='flex';
+    const done=v=>{$('mv').style.display='none';$('mvOk').onclick=null;$('mvCancel').onclick=null;res(v);};
+    $('mvOk').onclick=()=>{
+      if(sel.value==='__new__'){
+        const n=safeName(prompt('নতুন ফোল্ডারের নাম'));
+        if(!n) return;
+        const ex=extraFolders();if(!ex.includes(n)){ex.push(n);saveExtra(ex);}
+        done(n);
+      }else done(sel.value);
+    };
+    $('mvCancel').onclick=()=>done(null);
+  });
+}
+async function editCap(m,text){
+  await client.editMessage(channel,{message:m.id,text:text});
+}
+async function moveFile(m){
+  const t=await pickFolder('"'+nm(m)+'" কোন ফোল্ডারে নেবেন?',m._f);
+  if(t===null||t===m._f) return;
+  try{
+    log('সরানো হচ্ছে...');
+    await editCap(m,capFor(nm(m),t));
+    m._f=t;
+    fillFolderSel();render();renderGroups();
+    log('সরানো হয়েছে ✅');
+  }catch(e){log('Move error: '+(e.message||e));}
+}
+async function moveGroup(g){
+  const t=await pickFolder('"'+g.name+'" কোন ফোল্ডারে নেবেন?',g.folder);
+  if(t===null||t===g.folder) return;
+  try{
+    const idx=Object.keys(g.parts);
+    for(let k=0;k<idx.length;k++){
+      const i=idx[k];
+      log('সরানো হচ্ছে: অংশ '+(k+1)+'/'+idx.length);
+      await editCap(g.parts[i].m,partCap(g.name,i,g.total,g.size,g.parts[i].h,t));
+      await sleep(300);
+    }
+    g.folder=t;
+    fillFolderSel();render();renderGroups();
+    log('সরানো হয়েছে ✅');
+  }catch(e){log('Move error: '+(e.message||e));}
+}
+function newFolder(){
+  const n=safeName(prompt('নতুন ফোল্ডারের নাম'));
+  if(!n) return;
+  const ex=extraFolders();if(!ex.includes(n)){ex.push(n);saveExtra(ex);}
+  cur=n;fillFolderSel();render();renderGroups();
+  log('ফোল্ডার তৈরি: '+n+' (এখন আপলোড করলে এখানে যাবে)');
+}
+async function renameFolder(){
+  if(cur==='__all__'||cur==='') return log('আগে একটি ফোল্ডার বেছে নিন');
+  const old=cur;
+  const n=safeName(prompt('"'+old+'"-এর নতুন নাম',old));
+  if(!n||n===old) return;
+  try{
+    const fs=all.filter(m=>m._f===old);
+    const gs=groups.filter(g=>g.folder===old);
+    let c=0;const tot=fs.length+gs.reduce((a,g)=>a+Object.keys(g.parts).length,0);
+    for(const m of fs){log('নাম বদলানো '+(++c)+'/'+tot);await editCap(m,capFor(nm(m),n));m._f=n;await sleep(300);}
+    for(const g of gs){
+      for(const i of Object.keys(g.parts)){
+        log('নাম বদলানো '+(++c)+'/'+tot);
+        await editCap(g.parts[i].m,partCap(g.name,i,g.total,g.size,g.parts[i].h,n));
+        await sleep(300);
+      }
+      g.folder=n;
+    }
+    const ex=extraFolders().filter(x=>x!==old);
+    if(!ex.includes(n)) ex.push(n);
+    saveExtra(ex);
+    cur=n;fillFolderSel();render();renderGroups();
+    log('নাম বদলানো হয়েছে ✅');
+  }catch(e){log('Rename error: '+(e.message||e));}
+}
+function deleteFolder(){
+  if(cur==='__all__'||cur==='') return log('আগে একটি ফোল্ডার বেছে নিন');
+  const has=all.some(m=>m._f===cur)||groups.some(g=>g.folder===cur);
+  if(has) return log('ফোল্ডারে ফাইল আছে। আগে ফাইলগুলো 📁 দিয়ে অন্য ফোল্ডারে সরান বা মুছুন।');
+  if(!confirm('"'+cur+'" ফোল্ডারটি মুছবেন?')) return;
+  saveExtra(extraFolders().filter(x=>x!==cur));
+  cur='__all__';fillFolderSel();render();renderGroups();
+  log('ফোল্ডার মোছা হয়েছে ✅');
+}
+/* ===== ভাগ ১ শেষ ===== */
+  /* ---------- লগইন ও আপলোড ---------- */
 async function login(){
   try{
     const {TelegramClient,StringSession}=lib();
@@ -146,13 +372,14 @@ async function setupChannel(){
 async function upload(){
   const files=[...$('file').files];
   if(!files.length) return log('আগে ফাইল বাছুন');
+  const fo=upFolder();
   for(const f of files){
     try{
       log('Uploading: '+f.name);
       const B=getBuf(),CF=getCustomFile();
       const data=B.from(await f.arrayBuffer());
       const cf=new CF(f.name,f.size,'',data);
-      await client.sendFile(channel,{file:cf,forceDocument:true,caption:f.name,workers:3,
+      await client.sendFile(channel,{file:cf,forceDocument:true,caption:capFor(f.name,fo),workers:3,
         progressCallback:p=>{$('bar').value=Math.round(Number(p)*100)}});
     }catch(e){log('Upload error: '+(e.message||e));return;}
   }
@@ -165,10 +392,11 @@ async function uploadSplit(){
   const files=[...$('file').files];
   if(!files.length) return log('আগে ফাইল বাছুন');
   const B=getBuf(),CF=getCustomFile();
+  const fo=upFolder();
   for(const f of files){
     const total=Math.ceil(f.size/PART);
     const safe=f.name.replace(/\|/g,'_');
-    const ex=groups.find(g=>g.name===safe&&g.size===f.size);
+    const ex=groups.find(g=>g.name===safe&&g.size===f.size&&g.total===total&&g.folder===fo);
     for(let i=0;i<total;i++){
       try{
         log('অংশ '+(i+1)+'/'+total+' : '+f.name);
@@ -177,9 +405,8 @@ async function uploadSplit(){
         if(ex&&ex.parts[i+1]&&ex.parts[i+1].h===h) continue;
         const data=B.from(ab);
         const pname=safe+'.part'+String(i+1).padStart(3,'0');
-        const cap=['MCPART',safe,i+1,total,f.size,h].join('|');
         const cf=new CF(pname,data.length,'',data);
-        await client.sendFile(channel,{file:cf,forceDocument:true,caption:cap,workers:3,
+        await client.sendFile(channel,{file:cf,forceDocument:true,caption:partCap(safe,i+1,total,f.size,h,fo),workers:3,
           progressCallback:p=>{$('bar').value=Math.round(Number(p)*100)}});
       }catch(e){log('Upload error (অংশ '+(i+1)+'): '+(e.message||e));return;}
     }
@@ -197,14 +424,19 @@ async function refresh(){
     const list=[];
     msgs.filter(m=>m.file).forEach(m=>{
       const p=(m.message||'').split('|');
-      if(p[0]==='MCPART'&&p.length===6){
-        const key=p[1]+'|'+p[4];
-        const g=map[key]||(map[key]={name:p[1],size:Number(p[4]),total:Number(p[3]),parts:{}});
+      if(p[0]==='MCPART'&&(p.length===6||p.length===7)){
+        const fo=p[6]||'';
+        const key=p[1]+'|'+p[4]+'|'+p[3]+'|'+fo;
+        const g=map[key]||(map[key]={name:p[1],size:Number(p[4]),total:Number(p[3]),folder:fo,parts:{}});
         g.parts[Number(p[2])]={m:m,h:p[5]};
-      }else list.push(m);
+      }else{
+        m._f=(p[0]==='MCDIR'&&p.length>=3)?p[1]:'';
+        list.push(m);
+      }
     });
     all=list;
     groups=Object.values(map);
+    fillFolderSel();
     render();
     renderGroups();
     log(all.length+' টি ফাইল, '+groups.length+' টি বড় ফাইল');
@@ -214,7 +446,7 @@ async function refresh(){
 function render(){
   const q=$('q').value.trim().toLowerCase();
   const k=$('kind').value,s=$('sort').value;
-  const a=all.filter(m=>(k==='all'||kind(m)===k)&&(!q||nm(m).toLowerCase().includes(q)));
+  const a=all.filter(m=>inF(m._f)&&(k==='all'||kind(m)===k)&&(!q||nm(m).toLowerCase().includes(q)));
   a.sort((x,y)=>s==='name'?nm(x).localeCompare(nm(y)):s==='size'?Number(y.file.size)-Number(x.file.size):y.id-x.id);
   view=a.filter(m=>['photo','video','audio'].includes(kind(m)));
   const box=$('list');box.innerHTML='';
@@ -223,30 +455,32 @@ function render(){
     const d=document.createElement('div');
     const n=document.createElement('div');n.className='n';n.textContent=nm(m);
     const t=document.createElement('div');t.className='m';
-    t.textContent=mb(m.file.size)+' • '+new Date(m.date*1000).toLocaleDateString();
+    t.textContent=mb(m.file.size)+' • '+new Date(m.date*1000).toLocaleDateString()+((cur==='__all__'&&m._f)?' • 📁 '+m._f:'');
     d.append(n,t);
     if(['photo','video','audio'].includes(kind(m))){n.onclick=()=>openV(view.indexOf(m));}
     else{n.onclick=()=>download(m);}
+    const b0=document.createElement('button');b0.textContent='📁';b0.className='mv';b0.onclick=()=>moveFile(m);
     const b1=document.createElement('button');b1.textContent='⬇';b1.onclick=()=>download(m);
     const b2=document.createElement('button');b2.textContent='🗑';b2.className='del';b2.onclick=()=>del(m);
-    row.append(d,b1,b2);box.append(row);
+    row.append(d,b0,b1,b2);box.append(row);
   });
   if(!a.length) box.textContent='কোনো ফাইল নেই';
 }
 
 function renderGroups(){
   const box=$('groups');box.innerHTML='';
-  groups.forEach(g=>{
+  groups.filter(g=>inF(g.folder)).forEach(g=>{
     const have=Object.keys(g.parts).length;
     const row=document.createElement('div');row.className='row';
     const d=document.createElement('div');
     const n=document.createElement('div');n.className='n';n.textContent='📦 '+g.name;
     const t=document.createElement('div');t.className='m';
-    t.textContent=mb(g.size)+' • অংশ '+have+'/'+g.total+(have<g.total?' ⚠ অসম্পূর্ণ':'');
+    t.textContent=mb(g.size)+' • অংশ '+have+'/'+g.total+(have<g.total?' ⚠ অসম্পূর্ণ':'')+((cur==='__all__'&&g.folder)?' • 📁 '+g.folder:'');
     d.append(n,t);
+    const b0=document.createElement('button');b0.textContent='📁';b0.className='mv';b0.onclick=()=>moveGroup(g);
     const b1=document.createElement('button');b1.textContent='⬇';b1.onclick=()=>joinDownload(g);
     const b2=document.createElement('button');b2.textContent='🗑';b2.className='del';b2.onclick=()=>delGroup(g);
-    row.append(d,b1,b2);box.append(row);
+    row.append(d,b0,b1,b2);box.append(row);
   });
 }
 
@@ -284,6 +518,7 @@ async function joinDownload(g){
 }
 
 async function del(m){
+  if(!(await askPin('মোছার জন্য PIN দিন',true))) return;
   if(!confirm('"'+nm(m)+'" স্থায়ীভাবে মুছে ফেলবেন? এটি আর ফেরত আনা যাবে না.')) return;
   try{
     await client.deleteMessages(channel,[m.id],{revoke:true});
@@ -294,6 +529,7 @@ async function del(m){
 }
 
 async function delGroup(g){
+  if(!(await askPin('মোছার জন্য PIN দিন',true))) return;
   if(!confirm('"'+g.name+'" ও এর সব অংশ স্থায়ীভাবে মুছে ফেলবেন?')) return;
   try{
     const ids=Object.values(g.parts).map(p=>p.m.id);
@@ -343,9 +579,17 @@ $('refreshBtn').onclick=refresh;
 $('q').oninput=render;
 $('kind').onchange=render;
 $('sort').onchange=render;
+$('folder').onchange=()=>{cur=$('folder').value;render();renderGroups();};
+$('fNew').onclick=newFolder;
+$('fRen').onclick=renameFolder;
+$('fDel').onclick=deleteFolder;
 $('vclose').onclick=closeV;
 $('vprev').onclick=()=>openV(vi-1);
 $('vnext').onclick=()=>openV(vi+1);
+$('lockBtn').onclick=async()=>{closeV();await askPin('PIN দিন',false);};
+$('pinBtn').onclick=async()=>{
+  if(await askPin('বর্তমান PIN দিন',true)){await setupPin();log('PIN বদলানো হয়েছে ✅');}
+};
 (function(){
   let x0=0;
   const b=$('vbody');
@@ -357,5 +601,12 @@ $('vnext').onclick=()=>openV(vi+1);
   },{passive:true});
 })();
 
-if(localStorage.getItem('session')&&localStorage.getItem('apiId')) login();
+/* ---------- শুরু: আগে PIN, তারপর অটো-লগইন ---------- */
+(async function(){
+  try{
+    if(!hasPin()) await setupPin();
+    else await askPin('PIN দিন',false);
+    if(localStorage.getItem('session')&&localStorage.getItem('apiId')) login();
+  }catch(e){log('Error: '+(e.message||e));}
+})();
 </script></body></html>
